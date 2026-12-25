@@ -152,6 +152,7 @@ static void test_udp(int family)
 	struct timeval timeout = { .tv_sec = 2 };
 	socklen_t len = family == AF_INET ? sizeof(*v4) : sizeof(*v6);
 	unsigned int n, i;
+	int ret;
 
 	addr.ss_family = family;
 	if (family == AF_INET)
@@ -159,9 +160,20 @@ static void test_udp(int family)
 	else
 		v6->sin6_addr = in6addr_loopback;
 	udp_rx = socket(family, SOCK_DGRAM, 0);
+	if (family == AF_INET6 && udp_rx < 0 && errno == EAFNOSUPPORT) {
+		puts("SKIP: IPv6 sockets unavailable");
+		return;
+	}
+	assert(udp_rx >= 0);
+	ret = bind(udp_rx, (void *)&addr, len);
+	if (family == AF_INET6 && ret < 0 && errno == EADDRNOTAVAIL) {
+		puts("SKIP: IPv6 loopback unavailable");
+		close(udp_rx);
+		return;
+	}
+	assert(!ret);
 	udp_tx = socket(family, SOCK_DGRAM, 0);
-	assert(udp_rx >= 0 && udp_tx >= 0);
-	assert(!bind(udp_rx, (void *)&addr, len));
+	assert(udp_tx >= 0);
 	assert(!getsockname(udp_rx, (void *)&addr, &len));
 	assert(!connect(udp_tx, (void *)&addr, len));
 	assert(!setsockopt(udp_rx, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));

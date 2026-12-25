@@ -23,13 +23,13 @@ or duplicated. Metadata, unknown node fields and the input buffer must be
 preserved. Further cases cover indivisible oversized metadata in the last
 node, oversized station records, small MTUs, host-only updates and send
 errors. Two tests send and receive messages through actual IPv4/IPv6
-loopback UDP sockets; IPv6 loopback must be available in the test environment.
+loopback UDP sockets. Only the IPv6 subtest is skipped if the address family
+or the loopback address is unavailable. Use `ctest -V` to see skip messages.
 
 `remote-socket` also exercises the actual send path with mocked system
 calls: no MTU query without an open socket, continued sends after removal of
-the receive watch, valid
-descriptor 0 and a controlled MTU query failure. The initial periodic send
-is started only after socket initialization.
+the receive watch, valid descriptor 0 and a controlled MTU query failure.
+The initial periodic send is started only after socket initialization.
 
 ## Protocol and limitations
 
