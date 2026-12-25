@@ -51,7 +51,10 @@ smaller local interface MTUs, accounting for IPv4/IPv6 and UDP headers.
 This is not general path-MTU discovery for tunnels or routed networks.
 Each node is checked before any part of it is sent. If its metadata or an
 individual station record cannot fit, that node is skipped and the sender
-logs the skipped count. If the host metadata or every node is too large,
+logs the first nonzero skipped count and changes to it per interface.
+A successful full update with no skips silently clears the count. Single
+station updates and failed sends cannot clear it. Send errors are still
+reported independently. If the host metadata or every node is too large,
 the sender reports `EMSGSIZE`. No record is truncated.
 A later socket send error can still leave a partially received update,
 as with ordinary UDP loss; subsequent periodic updates continue normally.
