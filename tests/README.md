@@ -55,7 +55,10 @@ logs the first nonzero skipped count and changes to it per interface.
 A successful full update with no skips silently clears the count. Single
 station updates and failed sends cannot clear it. Send errors are still
 reported independently. If the host metadata or every node is too large,
-the sender reports `EMSGSIZE`. No record is truncated.
+the sender reports `EMSGSIZE` once per interface until the result of a
+full update changes. A station update cannot repeat an existing size
+warning. Socket errors, including `EMSGSIZE`, are always logged.
+No record is truncated.
 A later socket send error can still leave a partially received update,
 as with ordinary UDP loss; subsequent periodic updates continue normally.
 

@@ -47,7 +47,7 @@ static uint32_t msg_seq;
 struct interface {
 	struct vlist_node node;
 	int ifindex;
-	int skipped_nodes;
+	int size_warning; /* skipped count, or -EMSGSIZE if nothing fit */
 };
 
 static void
@@ -540,19 +540,24 @@ static int interface_send_msg_v6(struct interface *iface, struct blob_attr *data
 	return 0;
 }
 
+struct update_context {
+	struct interface *iface;
+	bool emitted;
+};
+
 static int interface_emit_msg(struct blob_attr *data, void *priv)
 {
-	struct interface *iface = priv;
+	struct update_context *ctx = priv;
 
-	if (config.ipv6) {
-		return interface_send_msg_v6(iface, data);
-	} else {
-		return interface_send_msg_v4(iface, data);
-	}
+	ctx->emitted = true;
+	if (config.ipv6)
+		return interface_send_msg_v6(ctx->iface, data);
+	return interface_send_msg_v4(ctx->iface, data);
 }
 
 static void interface_send_msg(struct interface *iface, struct blob_attr *data, bool full_update)
 {
+	struct update_context ctx = { .iface = iface };
 	struct ifreq ifr = {};
 	size_t limit;
 	int ret;
@@ -568,14 +573,18 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data, 
 	}
 	limit = usteer_message_payload_limit(ifr.ifr_mtu > 0 ? ifr.ifr_mtu : 0,
 					    config.ipv6);
-	ret = usteer_message_send(data, limit, interface_emit_msg, iface);
+	ret = usteer_message_send(data, limit, interface_emit_msg, &ctx);
 
-	/* A single-station update says nothing about other skipped nodes. */
-	if (full_update && ret >= 0) {
-		if (ret && ret != iface->skipped_nodes)
+	/* The socket can also return EMSGSIZE. Only suppress local size errors. */
+	if (ret == -EMSGSIZE && !ctx.emitted) {
+		if (iface->size_warning == ret || (!full_update && iface->size_warning))
+			return;
+		iface->size_warning = ret;
+	} else if (full_update && ret >= 0) {
+		if (ret && ret != iface->size_warning)
 			MSG(FATAL, "Skipped %d oversized node(s) on %s (payload limit %zu)\n",
 			    ret, interface_name(iface), limit);
-		iface->skipped_nodes = ret;
+		iface->size_warning = ret;
 	}
 	if (ret < 0)
 		MSG(FATAL, "Cannot send remote update on %s (payload limit %zu): %s\n",

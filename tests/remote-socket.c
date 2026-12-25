@@ -19,7 +19,8 @@ static ssize_t mock_sendto(int fd, const void *data, size_t len, int flags,
 
 struct usteer_config config;
 static unsigned int mtu_queries, sends, errors;
-static bool fail_mtu, fail_send;
+static bool fail_mtu;
+static int send_error;
 
 void debug_msg(int level, const char *func, int line, const char *format, ...)
 {
@@ -49,8 +50,8 @@ static ssize_t mock_sendmsg(int fd, const struct msghdr *msg, int flags)
 {
 	assert(fd == 0 && msg->msg_iovlen == 1);
 	sends++;
-	if (fail_send) {
-		errno = ENETUNREACH;
+	if (send_error) {
+		errno = send_error;
 		return -1;
 	}
 	return msg->msg_iov[0].iov_len;
@@ -63,7 +64,7 @@ static ssize_t mock_sendto(int fd, const void *data, size_t len, int flags,
 	return -1;
 }
 
-static void make_partial_update(unsigned int oversized)
+static void make_node_update(unsigned int oversized, bool include_small)
 {
 	void *nodes, *node;
 	unsigned int i;
@@ -78,6 +79,10 @@ static void make_partial_update(unsigned int oversized)
 		blob_put(&buf, APMSG_NODE_STATIONS, NULL, 0);
 		blob_nest_end(&buf, node);
 	}
+	if (!include_small) {
+		blob_nest_end(&buf, nodes);
+		return;
+	}
 	node = blob_nest_start(&buf, 0);
 	blob_put_string(&buf, APMSG_NODE_NAME, "test");
 	blob_put_string(&buf, APMSG_NODE_SSID, "test");
@@ -87,6 +92,63 @@ static void make_partial_update(unsigned int oversized)
 	blob_put(&buf, APMSG_NODE_STATIONS, NULL, 0);
 	blob_nest_end(&buf, node);
 	blob_nest_end(&buf, nodes);
+}
+
+static void make_partial_update(unsigned int oversized)
+{
+	make_node_update(oversized, true);
+}
+
+static void test_size_warnings(void)
+{
+	struct interface a = {}, b = {};
+
+	a.node.avl.key = "test0";
+	b.node.avl.key = "test1";
+	remote_fd.fd = 0;
+	fail_mtu = false;
+	sends = errors = 0;
+
+	/* Nothing fits. Repeated full and station updates share a warning. */
+	make_node_update(1, false);
+	interface_send_msg(&a, buf.head, true);
+	interface_send_msg(&a, buf.head, true);
+	interface_send_msg(&a, buf.head, false);
+	assert(errors == 1 && !sends);
+	interface_send_msg(&b, buf.head, false);
+	interface_send_msg(&b, buf.head, false);
+	assert(errors == 2 && !sends);
+
+	/* Successful station updates and socket errors do not clear it. */
+	make_partial_update(0);
+	interface_send_msg(&a, buf.head, false);
+	send_error = EMSGSIZE;
+	interface_send_msg(&a, buf.head, true);
+	interface_send_msg(&a, buf.head, true);
+	send_error = 0;
+	assert(errors == 4 && sends == 3);
+	make_node_update(1, false);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 4);
+
+	/* A station may belong to a node already reported as skipped. */
+	make_partial_update(1);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 5);
+	make_node_update(1, false);
+	interface_send_msg(&a, buf.head, false);
+	assert(errors == 5);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 6);
+
+	/* Only a clean full update establishes recovery on this interface. */
+	make_partial_update(0);
+	interface_send_msg(&a, buf.head, true);
+	make_node_update(1, false);
+	interface_send_msg(&a, buf.head, false);
+	assert(errors == 7 && sends == 5);
+	interface_send_msg(&b, buf.head, true);
+	assert(errors == 7 && sends == 5);
 }
 
 static void test_skip_warnings(void)
@@ -134,10 +196,10 @@ static void test_skip_warnings(void)
 
 	/* Send failures remain visible and do not clear a previous warning. */
 	make_partial_update(0);
-	fail_send = true;
+	send_error = ENETUNREACH;
 	interface_send_msg(&a, buf.head, true);
 	interface_send_msg(&a, buf.head, true);
-	fail_send = false;
+	send_error = 0;
 	assert(errors == 8);
 	make_partial_update(1);
 	interface_send_msg(&a, buf.head, true);
@@ -170,6 +232,7 @@ int main(void)
 	remote_fd.fd = -1;
 	interface_send_msg(&iface, buf.head, true);
 	assert(mtu_queries == 3 && sends == 2 && errors == 1);
+	test_size_warnings();
 	test_skip_warnings();
 	blob_buf_free(&buf);
 	puts("remote-socket: all tests passed");
