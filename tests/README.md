@@ -19,10 +19,12 @@ The test uses the unchanged parser from `parse.c`. It checks byte-identical
 forwarding of small messages, limits exactly at and just below the message
 size, and 1,001 payload limits from 200 to 1,200 bytes with 300 stations
 across two nodes plus a third, empty node. Station records must not be lost
-or duplicated. Metadata, unknown node fields and the input buffer must be
+or duplicated. Four equal nodes must fit in two datagrams at the exact
+two-node boundary and require four datagrams one byte below it.
+Metadata, unknown node fields and the input buffer must be
 preserved. Further cases cover indivisible oversized metadata in each
-node position, oversized station records, small MTUs, host-only updates and send
-errors. Two tests send and receive messages through actual IPv4/IPv6
+node position, oversized station records, small MTUs, host-only updates
+and send errors. Two tests send and receive messages through actual IPv4/IPv6
 loopback UDP sockets. Only the IPv6 subtest is skipped if the address family
 or the loopback address is unavailable. Use `ctest -V` to see skip messages.
 
@@ -33,7 +35,10 @@ The initial periodic send is started only after socket initialization.
 
 ## Protocol and limitations
 
-Splitting uses only existing message fields. Each chunk contains the same
+Consecutive nodes share a datagram while they fit. A node too large for
+one datagram is split at station boundaries. Its last batch can share
+space with the next node. Splitting uses only existing message fields.
+Each chunk contains the same
 host metadata and sequence number as the logical update. The existing
 receiver does not use the sequence number to suppress duplicates and
 updates station records individually; missing stations are not deleted

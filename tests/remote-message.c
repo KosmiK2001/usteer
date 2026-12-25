@@ -12,8 +12,8 @@
 #include "remote.h"
 
 static struct blob_buf input;
-static unsigned int seen[3][200];
-static unsigned int nodes_seen[3], emitted, fail_at;
+static unsigned int seen[4][200];
+static unsigned int nodes_seen[4], emitted, fail_at;
 static size_t cap;
 static bool expect_identical;
 static unsigned int metadata_node = 2, station_extra;
@@ -29,7 +29,8 @@ static struct blob_attr *field(struct blob_attr *data, unsigned int id)
 	return NULL;
 }
 
-static void make_message(unsigned int count, unsigned int metadata)
+static void build_message(unsigned int populated, unsigned int count,
+			  bool empty_node, unsigned int metadata)
 {
 	unsigned int n, i;
 	void *nodes, *node, *stations, *station;
@@ -42,7 +43,9 @@ static void make_message(unsigned int count, unsigned int metadata)
 	blob_put_int32(&input, APMSG_SEQ, 456);
 	blob_put(&input, APMSG_HOST_INFO, NULL, 0);
 	nodes = blob_nest_start(&input, APMSG_NODES);
-	for (n = 0; n < 3; n++) {
+	for (n = 0; n < populated + empty_node; n++) {
+		unsigned int num_sta = n < populated ? count : 0;
+
 		node = blob_nest_start(&input, 0);
 		snprintf(name, sizeof(name), "radio%u", n);
 		blob_put_string(&input, APMSG_NODE_NAME, name);
@@ -50,11 +53,11 @@ static void make_message(unsigned int count, unsigned int metadata)
 		addr[0] = n;
 		blob_put(&input, APMSG_NODE_BSSID, addr, 6);
 		blob_put_int32(&input, APMSG_NODE_FREQ, 2412);
-		blob_put_int32(&input, APMSG_NODE_N_ASSOC, n == 2 ? 0 : count);
+		blob_put_int32(&input, APMSG_NODE_N_ASSOC, num_sta);
 		blob_put(&input, APMSG_NODE_NODE_INFO, extra, n == metadata_node ? metadata : 0);
 		blob_put(&input, 31, "abc", 3);
 		stations = blob_nest_start(&input, APMSG_NODE_STATIONS);
-		for (i = 0; n != 2 && i < count; i++) {
+		for (i = 0; i < num_sta; i++) {
 			station = blob_nest_start(&input, 0);
 			addr[1] = i;
 			blob_put(&input, APMSG_STA_ADDR, addr, 6);
@@ -71,6 +74,11 @@ static void make_message(unsigned int count, unsigned int metadata)
 		blob_nest_end(&input, node);
 	}
 	blob_nest_end(&input, nodes);
+}
+
+static void make_message(unsigned int count, unsigned int metadata)
+{
+	build_message(2, count, true, metadata);
 }
 
 static int receive_message(struct blob_attr *data, void *priv)
@@ -97,7 +105,7 @@ static int receive_message(struct blob_attr *data, void *priv)
 	blob_for_each_attr(node, msg.nodes, rem) {
 		assert(parse_apmsg_node(&node_msg, node));
 		n = (unsigned char)node_msg.bssid[0];
-		assert(n < 3);
+		assert(n < 4);
 		nodes_seen[n]++;
 		original = NULL;
 		blob_for_each_attr(cur, original_nodes, orig_rem)
@@ -210,7 +218,19 @@ int main(void)
 	assert(emitted == 1);
 	reset(blob_pad_len(input.head) - 1);
 	assert(!usteer_message_send(input.head, cap, receive_message, &input));
-	assert(emitted > 1);
+	assert(emitted == 2);
+
+	/* Four equal nodes: two fit exactly, one byte less requires four sends. */
+	build_message(4, 2, false, 0);
+	limit = blob_pad_len(input.head) - blob_len(field(input.head, APMSG_NODES)) / 2;
+	reset(limit);
+	assert(!usteer_message_send(input.head, cap, receive_message, &input));
+	assert(emitted == 2);
+	for (n = 0; n < 4; n++)
+		assert(nodes_seen[n] == 1 && seen[n][0] == 1 && seen[n][1] == 1);
+	reset(limit - 1);
+	assert(!usteer_message_send(input.head, cap, receive_message, &input));
+	assert(emitted == 4);
 
 	make_message(150, 16);
 	original = malloc(blob_pad_len(input.head));
@@ -249,6 +269,12 @@ int main(void)
 				assert(seen[n][i] == (n != metadata_node && n != 2));
 		}
 	}
+	/* Skipping the middle node should leave the current batch open. */
+	metadata_node = 1;
+	make_message(1, 1400);
+	reset(1200);
+	assert(usteer_message_send(input.head, cap, receive_message, &input) == 1);
+	assert(emitted == 1 && seen[0][0] && !nodes_seen[1] && nodes_seen[2]);
 	metadata_node = 2;
 
 	/* Even a late oversized station must not leak part of its node. */

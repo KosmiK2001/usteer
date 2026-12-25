@@ -60,18 +60,22 @@ static size_t copy_metadata(char *out, struct blob_attr *data, unsigned int skip
 	return len;
 }
 
-static int emit_chunk(char *out, size_t len, size_t nodes, size_t node,
-		      size_t stations, usteer_message_emit emit, void *priv)
+static int emit_chunk(char *out, size_t len, size_t nodes,
+		      usteer_message_emit emit, void *priv)
 {
 	blob_set_raw_len((struct blob_attr *)out, len);
 	blob_set_raw_len((struct blob_attr *)(out + nodes), len - nodes);
-	blob_set_raw_len((struct blob_attr *)(out + node), len - node);
-	blob_set_raw_len((struct blob_attr *)(out + stations), len - stations);
 	return emit((struct blob_attr *)out, priv);
 }
 
+static void finish_node(char *out, size_t len, size_t node, size_t stations)
+{
+	blob_set_raw_len((struct blob_attr *)(out + node), len - node);
+	blob_set_raw_len((struct blob_attr *)(out + stations), len - stations);
+}
+
 /* Check all indivisible records before emitting any part of this node. */
-static bool node_fits(struct blob_attr *node, struct blob_attr *stations, size_t room)
+static bool node_can_split(struct blob_attr *node, struct blob_attr *stations, size_t room)
 {
 	size_t overhead = metadata_size(node, APMSG_NODE_STATIONS) + sizeof(*stations);
 	struct blob_attr *sta;
@@ -91,7 +95,7 @@ int usteer_message_send(struct blob_attr *data, size_t limit,
 			usteer_message_emit emit, void *priv)
 {
 	struct blob_attr *nodes, *node, *stations, *sta;
-	size_t top_len, overhead, nodes_off, node_off, sta_off, len;
+	size_t top_len, overhead, nodes_off, sta_off, len;
 	int rem, sta_rem, ret = -EMSGSIZE, skipped = 0;
 	char *out;
 
@@ -112,26 +116,42 @@ int usteer_message_send(struct blob_attr *data, size_t limit,
 
 	nodes_off = copy_metadata(out, data, APMSG_NODES);
 	memcpy(out + nodes_off, nodes, sizeof(*nodes));
-	node_off = nodes_off + sizeof(*nodes);
+	len = top_len;
 	blob_for_each_attr(node, nodes, rem) {
 		stations = message_field(node, APMSG_NODE_STATIONS);
 		if (!stations) {
 			ret = -EINVAL;
 			goto out;
 		}
-		if (!node_fits(node, stations, limit - top_len)) {
+		if (blob_pad_len(node) > limit - top_len &&
+		    !node_can_split(node, stations, limit - top_len)) {
 			skipped++;
 			continue;
 		}
 
-		sta_off = node_off + copy_metadata(out + node_off, node, APMSG_NODE_STATIONS);
+		/* Keep whole nodes together whenever possible. */
+		if (len > top_len && blob_pad_len(node) > limit - len) {
+			ret = emit_chunk(out, len, nodes_off, emit, priv);
+			if (ret)
+				goto out;
+			len = top_len;
+		}
+		if (blob_pad_len(node) <= limit - len) {
+			memcpy(out + len, node, blob_pad_len(node));
+			len += blob_pad_len(node);
+			continue;
+		}
+
+		/* Split only at station boundaries. Keep the final batch open. */
+		sta_off = top_len + copy_metadata(out + top_len, node, APMSG_NODE_STATIONS);
 		memcpy(out + sta_off, stations, sizeof(*stations));
 		overhead = sta_off + sizeof(*stations);
 		len = overhead;
 
 		blob_for_each_attr(sta, stations, sta_rem) {
 			if (blob_pad_len(sta) > limit - len) {
-				ret = emit_chunk(out, len, nodes_off, node_off, sta_off, emit, priv);
+				finish_node(out, len, top_len, sta_off);
+				ret = emit_chunk(out, len, nodes_off, emit, priv);
 				if (ret)
 					goto out;
 				len = overhead;
@@ -139,10 +159,10 @@ int usteer_message_send(struct blob_attr *data, size_t limit,
 			memcpy(out + len, sta, blob_pad_len(sta));
 			len += blob_pad_len(sta);
 		}
-		ret = emit_chunk(out, len, nodes_off, node_off, sta_off, emit, priv);
-		if (ret)
-			goto out;
+		finish_node(out, len, top_len, sta_off);
 	}
+	if (len > top_len)
+		ret = emit_chunk(out, len, nodes_off, emit, priv);
 out:
 	free(out);
 	return ret ? ret : skipped;
