@@ -568,7 +568,10 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data)
 	limit = usteer_message_payload_limit(ifr.ifr_mtu > 0 ? ifr.ifr_mtu : 0,
 					    config.ipv6);
 	ret = usteer_message_send(data, limit, interface_emit_msg, iface);
-	if (ret)
+	if (ret > 0)
+		MSG(FATAL, "Skipped %d oversized node(s) on %s (payload limit %zu)\n",
+		    ret, interface_name(iface), limit);
+	else if (ret < 0)
 		MSG(FATAL, "Cannot send remote update on %s (payload limit %zu): %s\n",
 		    interface_name(iface), limit, strerror(-ret));
 }

@@ -16,7 +16,7 @@ static unsigned int seen[3][200];
 static unsigned int nodes_seen[3], emitted, fail_at;
 static size_t cap;
 static bool expect_identical;
-static unsigned int station_extra;
+static unsigned int metadata_node = 2, station_extra;
 static int udp_tx, udp_rx;
 
 static struct blob_attr *field(struct blob_attr *data, unsigned int id)
@@ -51,7 +51,7 @@ static void make_message(unsigned int count, unsigned int metadata)
 		blob_put(&input, APMSG_NODE_BSSID, addr, 6);
 		blob_put_int32(&input, APMSG_NODE_FREQ, 2412);
 		blob_put_int32(&input, APMSG_NODE_N_ASSOC, n == 2 ? 0 : count);
-		blob_put(&input, APMSG_NODE_NODE_INFO, extra, n == 2 ? metadata : 0);
+		blob_put(&input, APMSG_NODE_NODE_INFO, extra, n == metadata_node ? metadata : 0);
 		blob_put(&input, 31, "abc", 3);
 		stations = blob_nest_start(&input, APMSG_NODE_STATIONS);
 		for (i = 0; n != 2 && i < count; i++) {
@@ -63,7 +63,7 @@ static void make_message(unsigned int count, unsigned int metadata)
 			blob_put_int32(&input, APMSG_STA_SEEN, 10);
 			blob_put_int32(&input, APMSG_STA_LAST_CONNECTED, 20);
 			blob_put_int8(&input, APMSG_STA_CONNECTED, 1);
-			if (station_extra)
+			if (station_extra && n == 0 && i == count - 1)
 				blob_put(&input, 31, extra, station_extra);
 			blob_nest_end(&input, station);
 		}
@@ -238,15 +238,31 @@ int main(void)
 		ret = usteer_message_send(input.head, cap, receive_message, &input);
 		assert(ret == -EMSGSIZE && !emitted);
 	}
-	make_message(1, 1400);
-	reset(1200);
-	assert(usteer_message_send(input.head, cap, receive_message, &input) == -EMSGSIZE);
-	assert(!emitted);
+	/* An oversized node must not suppress its siblings, in any position. */
+	for (metadata_node = 0; metadata_node < 3; metadata_node++) {
+		make_message(30, 1400);
+		reset(1200);
+		assert(usteer_message_send(input.head, cap, receive_message, &input) == 1);
+		for (n = 0; n < 3; n++) {
+			assert(!!nodes_seen[n] == (n != metadata_node));
+			for (i = 0; i < 30; i++)
+				assert(seen[n][i] == (n != metadata_node && n != 2));
+		}
+	}
+	metadata_node = 2;
+
+	/* Even a late oversized station must not leak part of its node. */
 	station_extra = 1400;
-	make_message(1, 0);
+	make_message(30, 0);
 	reset(1200);
-	assert(usteer_message_send(input.head, cap, receive_message, &input) == -EMSGSIZE);
-	assert(!emitted);
+	assert(usteer_message_send(input.head, cap, receive_message, &input) == 1);
+	assert(!nodes_seen[0] && nodes_seen[1] && nodes_seen[2]);
+	for (i = 0; i < 30; i++)
+		assert(seen[1][i] == 1);
+	reset(1200);
+	fail_at = 1;
+	assert(usteer_message_send(input.head, cap, receive_message, &input) == -EIO);
+	assert(emitted == 1);
 	station_extra = 0;
 
 	make_message(0, 0);

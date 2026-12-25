@@ -20,8 +20,8 @@ forwarding of small messages, limits exactly at and just below the message
 size, and 1,001 payload limits from 200 to 1,200 bytes with 300 stations
 across two nodes plus a third, empty node. Station records must not be lost
 or duplicated. Metadata, unknown node fields and the input buffer must be
-preserved. Further cases cover indivisible oversized metadata in the last
-node, oversized station records, small MTUs, host-only updates and send
+preserved. Further cases cover indivisible oversized metadata in each
+node position, oversized station records, small MTUs, host-only updates and send
 errors. Two tests send and receive messages through actual IPv4/IPv6
 loopback UDP sockets. Only the IPv6 subtest is skipped if the address family
 or the loopback address is unavailable. Use `ctest -V` to see skip messages.
@@ -44,9 +44,10 @@ support this, but do not replace a multi-AP deployment test.
 The UDP payload limit is at most 1,200 bytes and is reduced further for
 smaller local interface MTUs, accounting for IPv4/IPv6 and UDP headers.
 This is not general path-MTU discovery for tunnels or routed networks.
-The entire message is checked for splittability before sending any chunk.
-An indivisible oversized metadata block or station record produces
-`EMSGSIZE` and a logged send error, not truncation or an oversized fallback.
+Each node is checked before any part of it is sent. If its metadata or an
+individual station record cannot fit, that node is skipped and the sender
+logs the skipped count. If the host metadata or every node is too large,
+the sender reports `EMSGSIZE`. No record is truncated.
 A later socket send error can still leave a partially received update,
 as with ordinary UDP loss; subsequent periodic updates continue normally.
 

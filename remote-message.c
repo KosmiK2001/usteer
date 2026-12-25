@@ -70,12 +70,29 @@ static int emit_chunk(char *out, size_t len, size_t nodes, size_t node,
 	return emit((struct blob_attr *)out, priv);
 }
 
+/* Check all indivisible records before emitting any part of this node. */
+static bool node_fits(struct blob_attr *node, struct blob_attr *stations, size_t room)
+{
+	size_t overhead = metadata_size(node, APMSG_NODE_STATIONS) + sizeof(*stations);
+	struct blob_attr *sta;
+	int rem;
+
+	if (overhead > room)
+		return false;
+
+	blob_for_each_attr(sta, stations, rem)
+		if (blob_pad_len(sta) > room - overhead)
+			return false;
+
+	return true;
+}
+
 int usteer_message_send(struct blob_attr *data, size_t limit,
 			usteer_message_emit emit, void *priv)
 {
 	struct blob_attr *nodes, *node, *stations, *sta;
-	size_t top_len, node_len, overhead, nodes_off, node_off, sta_off, len;
-	int rem, sta_rem, ret = 0;
+	size_t top_len, overhead, nodes_off, node_off, sta_off, len;
+	int rem, sta_rem, ret = -EMSGSIZE, skipped = 0;
 	char *out;
 
 	if (blob_pad_len(data) <= limit)
@@ -89,25 +106,6 @@ int usteer_message_send(struct blob_attr *data, size_t limit,
 	if (top_len > limit)
 		return -EMSGSIZE;
 
-	/* Validate the entire update before emitting any part of it. Metadata and
-	 * individual station records are indivisible in the existing protocol.
-	 * Never silently truncate them or fall back to IP fragmentation.
-	 */
-	blob_for_each_attr(node, nodes, rem) {
-		stations = message_field(node, APMSG_NODE_STATIONS);
-		if (!stations)
-			return -EINVAL;
-
-		node_len = metadata_size(node, APMSG_NODE_STATIONS) + sizeof(*stations);
-		if (node_len > limit - top_len)
-			return -EMSGSIZE;
-
-		overhead = top_len + node_len;
-		blob_for_each_attr(sta, stations, sta_rem)
-			if (blob_pad_len(sta) > limit - overhead)
-				return -EMSGSIZE;
-	}
-
 	out = malloc(limit);
 	if (!out)
 		return -ENOMEM;
@@ -117,6 +115,15 @@ int usteer_message_send(struct blob_attr *data, size_t limit,
 	node_off = nodes_off + sizeof(*nodes);
 	blob_for_each_attr(node, nodes, rem) {
 		stations = message_field(node, APMSG_NODE_STATIONS);
+		if (!stations) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (!node_fits(node, stations, limit - top_len)) {
+			skipped++;
+			continue;
+		}
+
 		sta_off = node_off + copy_metadata(out + node_off, node, APMSG_NODE_STATIONS);
 		memcpy(out + sta_off, stations, sizeof(*stations));
 		overhead = sta_off + sizeof(*stations);
@@ -138,5 +145,5 @@ int usteer_message_send(struct blob_attr *data, size_t limit,
 	}
 out:
 	free(out);
-	return ret;
+	return ret ? ret : skipped;
 }
