@@ -26,7 +26,8 @@ errors. Two tests send and receive messages through actual IPv4/IPv6
 loopback UDP sockets; IPv6 loopback must be available in the test environment.
 
 `remote-socket` also exercises the actual send path with mocked system
-calls: no MTU query before socket registration or after removal, valid
+calls: no MTU query without an open socket, continued sends after removal of
+the receive watch, valid
 descriptor 0 and a controlled MTU query failure. The initial periodic send
 is started only after socket initialization.
 

@@ -557,7 +557,7 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data)
 	int ret;
 
 	/* Node notifications can arrive before the remote socket is ready. */
-	if (!remote_fd.registered)
+	if (remote_fd.fd < 0)
 		return;
 
 	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", interface_name(iface));

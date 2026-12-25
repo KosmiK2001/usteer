@@ -70,19 +70,20 @@ int main(void)
 	assert(remote_fd.fd == -1 && !remote_fd.registered);
 	interface_send_msg(&iface, buf.head);
 	assert(!mtu_queries && !sends && !errors);
-	/* Descriptor zero is valid after registration, but not before it. */
+	/* Descriptor zero remains usable after a receive error removes the watch. */
 	remote_fd.fd = 0;
-	interface_send_msg(&iface, buf.head);
-	assert(!mtu_queries && !sends && !errors);
 	remote_fd.registered = true;
 	interface_send_msg(&iface, buf.head);
 	assert(mtu_queries == 1 && sends == 1 && !errors);
-	fail_mtu = true;
-	interface_send_msg(&iface, buf.head);
-	assert(mtu_queries == 2 && sends == 1 && errors == 1);
 	remote_fd.registered = false;
 	interface_send_msg(&iface, buf.head);
-	assert(mtu_queries == 2 && sends == 1 && errors == 1);
+	assert(mtu_queries == 2 && sends == 2 && !errors);
+	fail_mtu = true;
+	interface_send_msg(&iface, buf.head);
+	assert(mtu_queries == 3 && sends == 2 && errors == 1);
+	remote_fd.fd = -1;
+	interface_send_msg(&iface, buf.head);
+	assert(mtu_queries == 3 && sends == 2 && errors == 1);
 	blob_buf_free(&buf);
 	puts("remote-socket: all tests passed");
 	return 0;
