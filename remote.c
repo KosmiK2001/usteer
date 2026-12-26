@@ -631,6 +631,22 @@ static int interface_emit_msg(struct blob_attr *data, void *priv)
 	return interface_send_raw_v4(ctx->iface, payload, len);
 }
 
+/*
+ * Encoded size of a message, used by the splitter to pack chunks against what
+ * actually goes on the wire. interface_encode_payload() never returns more
+ * than the plain length, so an incompressible chunk still reports its real
+ * size and is cut further instead of being sent oversized.
+ */
+static size_t interface_wire_size(struct blob_attr *data, size_t len)
+{
+	size_t out_len;
+
+	(void)len;
+	interface_encode_payload(data, &out_len);
+
+	return out_len;
+}
+
 static void interface_send_msg(struct interface *iface, struct blob_attr *data, bool full_update)
 {
 	struct update_context ctx = { .iface = iface };
@@ -671,7 +687,10 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data, 
 		}
 	}
 
-	ret = usteer_message_send(data, limit, interface_emit_msg, &ctx);
+	ret = usteer_message_send(data, limit, interface_emit_msg,
+				  config.remote_compression != COMPRESS_NONE ?
+					  interface_wire_size : NULL,
+				  &ctx);
 
 	/* The socket can also return EMSGSIZE. Only suppress local size errors. */
 	if (ret == -EMSGSIZE && !ctx.emitted) {
