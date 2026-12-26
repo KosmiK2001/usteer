@@ -24,6 +24,10 @@ static int send_error;
 
 void debug_msg(int level, const char *func, int line, const char *format, ...)
 {
+	/* The MTU fallback logs at debug level; only failures count as errors. */
+	if (level == MSG_DEBUG)
+		return;
+
 	assert(level == MSG_FATAL);
 	errors++;
 }
@@ -168,31 +172,28 @@ static void test_skip_warnings(void)
 	interface_send_msg(&b, buf.head, true);
 	assert(errors == 2);
 
-	/* A station update or a failed MTU query cannot establish recovery. */
+	/* A station update cannot establish recovery. */
 	make_partial_update(0);
 	interface_send_msg(&a, buf.head, false);
-	fail_mtu = true;
-	interface_send_msg(&a, buf.head, true);
-	fail_mtu = false;
-	assert(errors == 3);
+	assert(errors == 2);
 	make_partial_update(1);
 	interface_send_msg(&a, buf.head, true);
-	assert(errors == 3);
+	assert(errors == 2);
 
 	make_partial_update(2);
 	interface_send_msg(&a, buf.head, true);
 	interface_send_msg(&a, buf.head, true);
-	assert(errors == 4);
+	assert(errors == 3);
 	make_partial_update(0);
 	interface_send_msg(&a, buf.head, true);
-	assert(errors == 4);
+	assert(errors == 3);
 	make_partial_update(2);
 	interface_send_msg(&a, buf.head, true);
-	assert(errors == 5 && sends == 9);
+	assert(errors == 4 && sends == 9);
 	make_partial_update(1);
 	interface_send_msg(&a, buf.head, true);
 	interface_send_msg(&b, buf.head, true);
-	assert(errors == 6 && sends == 11);
+	assert(errors == 5 && sends == 11);
 
 	/* Send failures remain visible and do not clear a previous warning. */
 	make_partial_update(0);
@@ -200,10 +201,10 @@ static void test_skip_warnings(void)
 	interface_send_msg(&a, buf.head, true);
 	interface_send_msg(&a, buf.head, true);
 	send_error = 0;
-	assert(errors == 8);
+	assert(errors == 7);
 	make_partial_update(1);
 	interface_send_msg(&a, buf.head, true);
-	assert(errors == 8 && sends == 14);
+	assert(errors == 7 && sends == 14);
 }
 
 int main(void)
@@ -226,12 +227,17 @@ int main(void)
 	remote_fd.registered = false;
 	interface_send_msg(&iface, buf.head, true);
 	assert(mtu_queries == 2 && sends == 2 && !errors);
+	/*
+	 * A failed MTU query falls back to 1500 bytes instead of dropping the
+	 * update: the send still happens and only a debug line is logged.
+	 */
 	fail_mtu = true;
 	interface_send_msg(&iface, buf.head, true);
-	assert(mtu_queries == 3 && sends == 2 && errors == 1);
+	assert(mtu_queries == 3 && sends == 3 && errors == 0);
+	fail_mtu = false;
 	remote_fd.fd = -1;
 	interface_send_msg(&iface, buf.head, true);
-	assert(mtu_queries == 3 && sends == 2 && errors == 1);
+	assert(mtu_queries == 3 && sends == 3 && errors == 0);
 	test_size_warnings();
 	test_skip_warnings();
 	blob_buf_free(&buf);

@@ -36,6 +36,7 @@
 #include "remote-message.h"
 #include "node.h"
 #include "compress.h"
+#include "remote-stream.h"
 
 static uint32_t local_id;
 static struct uloop_fd remote_fd = { .fd = -1 };
@@ -649,6 +650,7 @@ static size_t interface_wire_size(struct blob_attr *data, size_t len)
 
 static void interface_send_msg(struct interface *iface, struct blob_attr *data, bool full_update)
 {
+	static bool warned_blob_codec;
 	struct update_context ctx = { .iface = iface };
 	struct ifreq ifr = {};
 	size_t limit;
@@ -658,54 +660,68 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data, 
 	if (remote_fd.fd < 0)
 		return;
 
-	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", interface_name(iface));
-	if (ioctl(remote_fd.fd, SIOCGIFMTU, &ifr) < 0) {
-		MSG(FATAL, "Cannot read MTU for %s: %s\n", interface_name(iface), strerror(errno));
+	/*
+	 * With chunking off the update goes out as one datagram, as it did
+	 * before the splitter existed: no payload limit is needed, so the MTU
+	 * is never read and a failing SIOCGIFMTU cannot lose the update.
+	 */
+	if (config.remote_chunking == CHUNKING_OFF) {
+		ret = interface_emit_msg(data, &ctx);
+		if (ret)
+			MSG(FATAL, "Cannot send remote update on %s: %s\n",
+			    interface_name(iface), strerror(-ret));
 		return;
 	}
-	limit = usteer_message_payload_limit(ifr.ifr_mtu > 0 ? ifr.ifr_mtu : 0,
-					    config.ipv6);
 
-	/*
-	 * Compression runs before splitting, never after: a compressed stream
-	 * cannot be cut on record boundaries, only the blob can. So try the
-	 * whole update first. If it still fits after compression, one datagram
-	 * replaces the many the splitter would produce.
-	 */
-	if (config.remote_compression != COMPRESS_NONE) {
-		size_t clen;
-		void *cpayload = interface_encode_payload(data, &clen);
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", interface_name(iface));
+	if (ioctl(remote_fd.fd, SIOCGIFMTU, &ifr) < 0 || ifr.ifr_mtu <= 0) {
+		MSG(DEBUG, "Cannot read MTU for %s: %s, assuming 1500\n",
+		    interface_name(iface), strerror(errno));
+		ifr.ifr_mtu = 1500;
+	}
+	limit = usteer_message_payload_limit(ifr.ifr_mtu, config.ipv6);
+	if (!limit) {
+		MSG(FATAL, "Payload limit is zero for %s\n",
+		    interface_name(iface));
+		return;
+	}
 
-		if (clen < blob_pad_len(data) && clen <= limit) {
-			ret = config.ipv6
-				? interface_send_raw_v6(iface, cpayload, clen)
-				: interface_send_raw_v4(iface, cpayload, clen);
-			if (ret)
-				MSG(FATAL, "Cannot send remote update on %s: %s\n",
-				    interface_name(iface), strerror(-ret));
-			return;
+	if (config.remote_chunking == CHUNKING_BLOB) {
+		/*
+		 * Every chunk is a valid blob, so a peer without compression
+		 * support can parse it -- but only while the payload is not
+		 * encoded: a compressed chunk has no framing an older usteer
+		 * understands. Say it once instead of leaving the
+		 * compatibility claim ambiguous.
+		 */
+		if (config.remote_compression != COMPRESS_NONE && !warned_blob_codec) {
+			warned_blob_codec = true;
+			MSG(INFO, "remote_chunking=blob with remote_compression=%s: "
+			    "every peer must support compressed updates\n",
+			    compress_codec_name(config.remote_compression));
 		}
-	}
 
-	ret = usteer_message_send(data, limit, interface_emit_msg,
-				  config.remote_compression != COMPRESS_NONE ?
-					  interface_wire_size : NULL,
-				  &ctx);
+		ret = usteer_message_send(data, limit, interface_emit_msg,
+					  config.remote_compression != COMPRESS_NONE ?
+						  interface_wire_size : NULL,
+					  &ctx);
 
-	/* The socket can also return EMSGSIZE. Only suppress local size errors. */
-	if (ret == -EMSGSIZE && !ctx.emitted) {
-		if (iface->size_warning == ret || (!full_update && iface->size_warning))
-			return;
-		iface->size_warning = ret;
-	} else if (full_update && ret >= 0) {
-		if (ret && ret != iface->size_warning)
-			MSG(FATAL, "Skipped %d oversized node(s) on %s (payload limit %zu)\n",
-			    ret, interface_name(iface), limit);
-		iface->size_warning = ret;
+		/* The socket can also return EMSGSIZE. Only suppress local size errors. */
+		if (ret == -EMSGSIZE && !ctx.emitted) {
+			if (iface->size_warning == ret || (!full_update && iface->size_warning))
+				return;
+			iface->size_warning = ret;
+		} else if (full_update && ret >= 0) {
+			if (ret && ret != iface->size_warning)
+				MSG(FATAL, "Skipped %d oversized node(s) on %s (payload limit %zu)\n",
+				    ret, interface_name(iface), limit);
+			iface->size_warning = ret;
+		}
+		if (ret < 0)
+			MSG(FATAL, "Cannot send remote update on %s (payload limit %zu): %s\n",
+			    interface_name(iface), limit, strerror(-ret));
+		return;
 	}
-	if (ret < 0)
-		MSG(FATAL, "Cannot send remote update on %s (payload limit %zu): %s\n",
-		    interface_name(iface), limit, strerror(-ret));
 }
 
 static void usteer_send_sta_info(struct sta_info *sta)

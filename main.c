@@ -25,6 +25,7 @@
 
 #include "usteer.h"
 #include "compress.h"
+#include "remote-stream.h"
 #include "event.h"
 #include "node.h"
 
@@ -98,6 +99,7 @@ void usteer_init_defaults(void)
 	config.initial_connect_delay = 0;
 	config.remote_node_timeout = 10;
 	config.remote_compression = COMPRESS_NONE;
+	config.remote_chunking = CHUNKING_BLOB;
 	config.aggressiveness = 3;
 	config.reassociation_delay = 30;
 
