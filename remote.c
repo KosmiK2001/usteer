@@ -311,45 +311,28 @@ interface_add_node(struct usteer_remote_host *host, struct blob_attr *data)
 		interface_add_station(node, cur);
 }
 
+/*
+ * Apply an already decoded blob: validate it and update the peer state. Split
+ * out of the transport so that a reassembled streamed update takes exactly the
+ * same path as a datagram that arrived whole.
+ */
 static void
-interface_recv_msg(struct interface *iface, char *addr_str, void *buf, int len)
+interface_process_blob(struct interface *iface, char *addr_str, void *buf, int len)
 {
-	static char decomp_buf[APMGR_BUFLEN];
 	struct usteer_remote_host *host;
 	struct blob_attr *data = buf;
 	struct apmsg msg;
 	struct blob_attr *cur;
-	enum compress_codec codec;
 	int rem;
 
-	if (config.local_mode)
-		return;
-
 	/*
-	 * Compressed updates carry their own framing, so the format can be
-	 * told apart from a legacy blob without any extra header. A peer
-	 * running an older usteer never reaches this point with a
-	 * compressed payload: blob_pad_len() of the first four bytes does
-	 * not match the UDP length and the datagram is dropped below.
+	 * len can be as small as the payload of a single stream piece, which
+	 * may be shorter than the blob header itself. Reject it before
+	 * blob_pad_len() reads four bytes out of a shorter buffer.
 	 */
-	codec = compress_detect(buf, len);
-	if (codec != COMPRESS_NONE) {
-		int dlen;
-
-		dlen = compress_decode(codec, buf, len, decomp_buf,
-				       sizeof(decomp_buf));
-		if (dlen < 0) {
-			MSG(DEBUG, "Failed to decompress %s message (%d bytes)\n",
-			    compress_codec_name(codec), len);
-			return;
-		}
-
-		MSG(DEBUG, "Decompressed %s message: %d -> %d bytes\n",
-		    compress_codec_name(codec), len, dlen);
-
-		buf = decomp_buf;
-		len = dlen;
-		data = buf;
+	if (len < (int)sizeof(*data)) {
+		MSG(DEBUG, "Message too short (%d bytes)\n", len);
+		return;
 	}
 
 	if (blob_pad_len(data) != len) {
@@ -373,6 +356,101 @@ interface_recv_msg(struct interface *iface, char *addr_str, void *buf, int len)
 
 	blob_for_each_attr(cur, msg.nodes, rem)
 		interface_add_node(host, cur);
+}
+
+struct interface_stream_ctx {
+	struct interface *iface;
+	char *addr_str;
+};
+
+static void
+interface_stream_deliver(const void *data, size_t len, void *priv)
+{
+	static char decomp_buf[APMGR_BUFLEN];
+	struct interface_stream_ctx *ctx = priv;
+	enum compress_codec codec;
+	int dlen;
+
+	codec = compress_detect(data, len);
+	if (codec == COMPRESS_NONE) {
+		/*
+		 * Slicing runs on the encoded payload, and that payload is the
+		 * plain blob whenever compression is off, unavailable, failed or
+		 * did not shrink. Such an update is valid, so parse it as the
+		 * blob it is instead of dropping it.
+		 */
+		MSG(DEBUG, "Streamed update from %s carries no codec, using as blob\n",
+		    ctx->addr_str);
+		interface_process_blob(ctx->iface, ctx->addr_str, (void *)data, len);
+		return;
+	}
+
+	dlen = compress_decode(codec, data, len, decomp_buf, sizeof(decomp_buf));
+	if (dlen < 0) {
+		MSG(DEBUG, "Failed to decompress streamed update from %s (%zu bytes)\n",
+		    ctx->addr_str, len);
+		return;
+	}
+
+	interface_process_blob(ctx->iface, ctx->addr_str, decomp_buf, dlen);
+}
+
+static void
+interface_recv_msg(struct interface *iface, char *addr_str, void *buf, int len)
+{
+	static char decomp_buf[APMGR_BUFLEN];
+	enum compress_codec codec;
+
+	if (config.local_mode)
+		return;
+
+	/*
+	 * A streamed update is compressed first and then cut, so a piece is
+	 * not a blob at all. Recognise the framing, collect the pieces, and
+	 * decode only once the whole set has arrived.
+	 */
+	if (usteer_stream_is_piece(buf, len)) {
+		struct interface_stream_ctx ctx = {
+			.iface = iface,
+			.addr_str = addr_str,
+		};
+		int ret;
+
+		ret = usteer_stream_input(addr_str, iface->ifindex, buf, len,
+					  interface_stream_deliver, &ctx);
+		if (ret < 0)
+			MSG(DEBUG, "Rejected streamed piece from %s: %s\n",
+			    addr_str, strerror(-ret));
+		return;
+	}
+
+	/*
+	 * Compressed updates carry their own framing, so the format can be
+	 * told apart from a legacy blob without any extra header. A peer
+	 * without compression support never reaches this point with a
+	 * compressed payload: blob_pad_len() of the first four bytes does
+	 * not match the UDP length and the datagram is dropped below.
+	 */
+	codec = compress_detect(buf, len);
+	if (codec != COMPRESS_NONE) {
+		int dlen;
+
+		dlen = compress_decode(codec, buf, len, decomp_buf,
+				       sizeof(decomp_buf));
+		if (dlen < 0) {
+			MSG(DEBUG, "Failed to decompress %s message (%d bytes)\n",
+			    compress_codec_name(codec), len);
+			return;
+		}
+
+		MSG(DEBUG, "Decompressed %s message: %d -> %d bytes\n",
+		    compress_codec_name(codec), len, dlen);
+
+		buf = decomp_buf;
+		len = dlen;
+	}
+
+	interface_process_blob(iface, addr_str, buf, len);
 }
 
 static struct interface *
@@ -648,6 +726,16 @@ static size_t interface_wire_size(struct blob_attr *data, size_t len)
 	return out_len;
 }
 
+static int interface_emit_raw(const void *data, size_t len, void *priv)
+{
+	struct interface *iface = priv;
+
+	if (config.ipv6)
+		return interface_send_raw_v6(iface, (void *)data, len);
+
+	return interface_send_raw_v4(iface, (void *)data, len);
+}
+
 static void interface_send_msg(struct interface *iface, struct blob_attr *data, bool full_update)
 {
 	static bool warned_blob_codec;
@@ -721,6 +809,31 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data, 
 			MSG(FATAL, "Cannot send remote update on %s (payload limit %zu): %s\n",
 			    interface_name(iface), limit, strerror(-ret));
 		return;
+	}
+
+	if (config.remote_chunking == CHUNKING_STREAM) {
+		size_t clen;
+		void *payload = interface_encode_payload(data, &clen);
+
+		/*
+		 * Slicing happens on the encoded bytes, never on the blob: the
+		 * metadata appears once in the stream, so a piece carries only
+		 * its framing. This is what makes chunking cheaper than the IP
+		 * fragmentation it removes.
+		 */
+		if (clen > limit) {
+			ret = usteer_stream_send(payload, clen, limit,
+						 interface_emit_raw, iface);
+			if (ret < 0)
+				MSG(FATAL, "Cannot send streamed update on %s: %s\n",
+				    interface_name(iface), strerror(-ret));
+			return;
+		}
+
+		ret = interface_emit_raw(payload, clen, iface);
+		if (ret)
+			MSG(FATAL, "Cannot send remote update on %s: %s\n",
+			    interface_name(iface), strerror(-ret));
 	}
 }
 
@@ -836,6 +949,7 @@ usteer_send_update_timer(struct uloop_timeout *t)
 
 	usteer_update_time();
 	uloop_timeout_set(t, config.remote_update_interval);
+	usteer_stream_gc();
 
 	if (!config.local_mode &&
 	    (!avl_is_empty(&local_nodes) || host_info_blob)) {

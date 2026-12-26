@@ -67,9 +67,13 @@ config usteer
 
 	# How an update that does not fit one datagram is sent.
 	# blob = split it into MTU-safe datagrams, each a complete message in the
-	#        existing format, so every usteer version can read it (default)
+	#        existing format, so every usteer version can read it (default);
+	#        the host and node metadata are repeated in every piece
 	# off = send it as one datagram, as usteer did before the splitter
 	#        existed; it may be IP-fragmented
+	# stream = compress the update, then split the compressed bytes into
+	#        pieces that the peer reassembles; metadata is carried once, and
+	#        every peer must support this to read the update
 	#option remote_chunking 'blob'
 
 	# Allow rejecting assoc requests for steering purposes (0/1)
